@@ -91,7 +91,6 @@ enum ListKind {
 
 impl<'a> Renderer<'a> {
     #[allow(clippy::too_many_arguments)]
-    #[allow(clippy::too_many_arguments)]
     fn new(
         source: &'a str,
         original_source: &'a str,
