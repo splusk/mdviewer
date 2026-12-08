@@ -60,57 +60,23 @@ fn tmux_allows_passthrough() -> bool {
         })
 }
 
-/// Parse the running tmux version string into (major, minor).
-/// Handles version strings like "tmux 3.3a", "tmux 3.4", "tmux next-3.5".
-fn tmux_version() -> Option<(u32, u32)> {
-    let out = std::process::Command::new("tmux").arg("-V").output().ok()?;
-    let s = String::from_utf8(out.stdout).ok()?;
-    let s = s.trim();
-    // Strip "tmux " prefix, then optional "next-" prefix.
-    let s = s.strip_prefix("tmux ").unwrap_or(s);
-    let s = s.strip_prefix("next-").unwrap_or(s);
-    // Strip trailing alphabetic suffix so "3.3a" → "3.3".
-    let s = s.trim_end_matches(|c: char| c.is_alphabetic());
-    let mut parts = s.splitn(2, '.');
-    let major: u32 = parts.next()?.parse().ok()?;
-    // Minor version defaults to 0 if absent (e.g. a hypothetical "tmux 4").
-    let minor: u32 = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
-    Some((major, minor))
-}
-
-/// Return `true` when the running tmux version supports native Sixel rendering
-/// (≥ 3.3) **and** `allow-sixel-images` is set to `on` in the global tmux
-/// configuration.
+/// Return `true` when the attached tmux client's terminal supports Sixel.
 ///
-/// tmux 3.3 introduced native Sixel support: tmux intercepts and renders Sixel
-/// data itself so no DCS passthrough to the outer terminal is required.  The
-/// outer terminal does not need to support Sixel.  Users must opt in by adding
-/// `set -g allow-sixel-images on` to their `tmux.conf`.
+/// tmux (built with Sixel support) re-encodes Sixel images for the outer
+/// terminal and only does so when that terminal advertises Sixel, which tmux
+/// reports as the `sixel` entry in `#{client_termfeatures}`.
 fn tmux_supports_sixel() -> bool {
-    match tmux_version() {
-        Some((major, minor)) if major > 3 || (major == 3 && minor >= 3) => {}
-        _ => return false,
-    }
     std::process::Command::new("tmux")
-        .args(["show-options", "-g", "allow-sixel-images"])
+        .args(["display-message", "-p", "#{client_termfeatures}"])
         .output()
         .ok()
-        .and_then(|out| {
-            if out.status.success() {
-                String::from_utf8(out.stdout).ok()
-            } else {
-                None
-            }
-        })
-        .is_some_and(|s| {
-            // Output format: "allow-sixel-images on\n"
-            let val = s
-                .trim()
-                .strip_prefix("allow-sixel-images")
-                .unwrap_or("")
-                .trim();
-            val == "on"
-        })
+        .filter(|out| out.status.success())
+        .and_then(|out| String::from_utf8(out.stdout).ok())
+        .is_some_and(|s| termfeatures_include_sixel(&s))
+}
+
+fn termfeatures_include_sixel(features: &str) -> bool {
+    features.trim().split(',').any(|f| f == "sixel")
 }
 
 /// Try to obtain terminal cell pixel dimensions from the tmux client.
@@ -206,10 +172,8 @@ pub fn detect_protocol() -> ImageProtocol {
         // Either passthrough is disabled or no recognised Kitty-Unicode /
         // iTerm2 terminal was detected.
         //
-        // Try native tmux Sixel next: since tmux 3.3, tmux can render Sixel
-        // graphics itself without any DCS passthrough — the outer terminal does
-        // not need to support Sixel.  Users must opt in via
-        // `set -g allow-sixel-images on` in their tmux.conf.
+        // Try tmux's native Sixel next: it needs no DCS passthrough, since
+        // tmux re-encodes the image for the outer terminal itself.
         if tmux_supports_sixel() {
             return ImageProtocol::Sixel;
         }
@@ -2467,6 +2431,22 @@ mod tests {
 
     // Shared mutex for tests that manipulate process-global env vars.
     static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    // ── tmux sixel detection ─────────────────────────────────────────────────
+
+    #[test]
+    fn termfeatures_with_sixel_is_detected() {
+        assert!(termfeatures_include_sixel(
+            "256,bpaste,clipboard,RGB,sixel,strikethrough,sync\n"
+        ));
+    }
+
+    #[test]
+    fn termfeatures_without_sixel_is_rejected() {
+        assert!(!termfeatures_include_sixel("256,bpaste,clipboard,RGB,sync"));
+        assert!(!termfeatures_include_sixel(""));
+        assert!(!termfeatures_include_sixel("sixels,nosixel"));
+    }
 
     // ── has_attempted / has_image ────────────────────────────────────────────
 
